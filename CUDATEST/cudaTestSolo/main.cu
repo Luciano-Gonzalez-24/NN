@@ -207,11 +207,11 @@ int main() {
                                  d_input, in_dims[l],
                                  &beta, d_Z[l], out_dims[l]));
 
-        // 2. Suma con broadcasting del sesgo b[l] [1 x out] a cada columna de Z[l] [B x out]
+        // 2. Suma del BIAS b[l] [1 x out] a cada columna
         CUDNN_CHECK(cudnnAddTensor(cudnn, &alpha, biasDesc[l], d_b[l], &alpha, zDesc[l], d_Z[l]));
 
-        // 3. Activacion no lineal: ReLU en capas ocultas (0..3), lineal en capa de salida (4)
-        if (l > NUM_LAYERS - 1) {
+        // 3. Activacion RELU en capa de salida (4)
+        if (l == NUM_LAYERS - 1) {
           CUDNN_CHECK(cudnnActivationForward(cudnn, relu, &alpha, zDesc[l], d_Z[l], &beta, zDesc[l], d_A[l]));
         } else {
           CUDA_CHECK(cudaMemcpy(d_A[l], d_Z[l], B * out_dims[l] * sizeof(float), cudaMemcpyDeviceToDevice));
