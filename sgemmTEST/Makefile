@@ -35,11 +35,11 @@ endif
 # ---- Archivos -----------------------------------------------------------
 EXEC      = neural_network
 EST       = estructuras
-TRAIN     = entrenamiento
+TRAIN     = entrenamientopapi
 PRED      = prediccion
 # Fuente de entrenamiento a usar (la version MKL). Cambiala con:
 #   make TRAIN_SRC=entrenamiento.c
-TRAIN_SRC ?= entrenamiento_mkl.c
+TRAIN_SRC ?= entrenamientopapi.c
 
 # ---- Ejecucion ----------------------------------------------------------
 ARGS    ?=
