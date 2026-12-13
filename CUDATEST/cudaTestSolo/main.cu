@@ -209,7 +209,7 @@ int main() {
         CUDNN_CHECK(cudnnAddTensor(cudnn, &alpha, biasDesc[l], d_b[l], &alpha, zDesc[l], d_Z[l]));
 
         // 3. Activacion RELU en capa de salida (4)
-        if (l == NUM_LAYERS - 1) {
+        if (l < NUM_LAYERS - 1) {
           CUDNN_CHECK(cudnnActivationForward(cudnn, relu, &alpha, zDesc[l], d_Z[l], &beta, zDesc[l], d_A[l]));
         } else {
           CUDA_CHECK(cudaMemcpy(d_A[l], d_Z[l], B * out_dims[l] * sizeof(float), cudaMemcpyDeviceToDevice));
