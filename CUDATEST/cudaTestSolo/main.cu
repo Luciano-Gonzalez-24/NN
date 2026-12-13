@@ -57,7 +57,6 @@ int main() {
   const int B = 256;              // Batch size
   const int epochs = 16;          // Epocas de entrenamiento3
   const float learning_rate = 0.01f;
-
   const int num_batches = n_examples / B; // 4096 batches por epoca
 
   // Arquitectura segun tabla:
@@ -81,7 +80,6 @@ int main() {
   }
 
   // Evaluacion paralela de Y = 2*X^2 + 1 usando OpenMP con 16 hilos
-  #pragma omp parallel for num_threads(n_threads)
   for (int i = 0; i < n_examples; i++) {
     Y[i] = 2.0f * X[i] * X[i] + 1.0f;
   }
