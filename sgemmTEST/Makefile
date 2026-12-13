@@ -6,6 +6,12 @@ RM      = rm -f
 MKLROOT    ?= /opt/intel/oneapi/mkl/latest
 MKL_LIBDIR := $(firstword $(wildcard $(MKLROOT)/lib/intel64 $(MKLROOT)/lib))
 
+# ---- PAPI ---------------------------------------------------------------
+# Activa o desactiva PAPI con: make USE_PAPI=1  o  make USE_PAPI=0
+USE_PAPI    ?= 1
+PAPI_INCDIR ?=
+PAPI_LIBDIR ?=
+
 # ---- Flags --------------------------------------------------------------
 OPT     ?= -Ofast
 ARCH    ?=
@@ -13,14 +19,27 @@ CFLAGS  = $(OPT) $(ARCH) -fopenmp -I$(MKLROOT)/include
 LDFLAGS = -L$(MKL_LIBDIR) -Wl,-rpath,$(MKL_LIBDIR) -Wl,--no-as-needed
 LDLIBS  = -lmkl_intel_lp64 -lmkl_gnu_thread -lmkl_core -lgomp -lpthread -lm -ldl
 
+ifneq ($(strip $(PAPI_INCDIR)),)
+	CFLAGS += -I$(PAPI_INCDIR)
+endif
+
+ifneq ($(strip $(PAPI_LIBDIR)),)
+	LDFLAGS += -L$(PAPI_LIBDIR) -Wl,-rpath,$(PAPI_LIBDIR)
+endif
+
+ifeq ($(USE_PAPI),1)
+	CFLAGS += -DUSE_PAPI
+	LDLIBS += -lpapi
+endif
+
 # ---- Archivos -----------------------------------------------------------
 EXEC      = neural_network
 EST       = estructuras
-TRAIN     = entrenamientopapi
+TRAIN     = entrenamiento
 PRED      = prediccion
 # Fuente de entrenamiento a usar (la version MKL). Cambiala con:
 #   make TRAIN_SRC=entrenamiento.c
-TRAIN_SRC ?= entrenamientopapi.c
+TRAIN_SRC ?= entrenamiento_mkl.c
 
 # ---- Ejecucion ----------------------------------------------------------
 ARGS    ?=
@@ -31,6 +50,9 @@ all: check $(EXEC)
 
 check:
 	@test -f $(MKLROOT)/include/mkl.h || (echo "ERROR: no encuentro mkl.h en '$(MKLROOT)/include'. Ejecuta: source /opt/intel/oneapi/setvars.sh" && exit 1)
+ifeq ($(USE_PAPI),1)
+	@echo "PAPI habilitado (-DUSE_PAPI -lpapi)"
+endif
 
 $(EXEC): main.o $(EST).o $(TRAIN).o $(PRED).o
 	$(CC) $(CFLAGS) main.o $(EST).o $(TRAIN).o $(PRED).o -o $(EXEC) $(LDFLAGS) $(LDLIBS)
@@ -65,15 +87,25 @@ run-spread:
 	OMP_PROC_BIND=spread OMP_PLACES=cores MKL_THREADING_LAYER=GNU ./$(EXEC) $(ARGS)
 
 # Barrido de hilos. Asume que el 1er argumento del programa es n_threads.
-# Guarda las lineas CSV en resultados.csv (la version hibrida anade fw_max y bw_max;
-# la version entrenamiento_mkl.c solo imprime las 5 primeras columnas)
+# Guarda tiempos en resultados.csv y, si USE_PAPI=1, contadores en papi_resultados.csv
 bench:
 	@echo "hilos,total,forward,backward,update,resto,fw_max,bw_max" > resultados.csv
+ifeq ($(USE_PAPI),1)
+	@echo "hilos,sum_cyc,sum_ins,sum_l1dcm,ipc_avg,max_cyc,max_ins,max_l1dcm" > papi_resultados.csv
+endif
 	@for T in $(THREADS); do \
 		echo "== $$T hilos"; \
-		$(PIN) ./$(EXEC) $$T | grep "^CSV" | sed 's/^CSV,//' >> resultados.csv; \
+		OUT=$$($(PIN) ./$(EXEC) $$T); \
+		printf "%s\n" "$$OUT" | grep "^CSV," | sed 's/^CSV,//' >> resultados.csv; \
+		if [ "$(USE_PAPI)" = "1" ]; then \
+			printf "%s\n" "$$OUT" | grep "^PAPI_CSV," | sed 's/^PAPI_CSV,//' >> papi_resultados.csv; \
+		fi; \
 	done
 	@cat resultados.csv
+ifeq ($(USE_PAPI),1)
+	@echo "--- PAPI ---"
+	@cat papi_resultados.csv
+endif
 
 clean:
 	$(RM) main.o $(EST).o $(TRAIN).o $(PRED).o $(EXEC)
