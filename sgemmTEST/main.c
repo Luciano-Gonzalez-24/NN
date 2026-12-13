@@ -1,4 +1,4 @@
-#include "entrenamiento.h"
+#include "entrenamientopapi.h"
 #include "estructuras.h"
 #include "prediccion.h"
 #include <omp.h>
