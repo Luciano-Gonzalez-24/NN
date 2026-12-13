@@ -52,11 +52,10 @@ int main() {
   // ================================================
   // 1. HIPERPARAMETROS Y ARQUITECTURA DE LA RED
   // ================================================
-  
+
   const int n_examples = 1048576; // 2^20 ejemplos totales
   const int B = 256;              // Batch size
-  const int epochs = 16;          // Epocas de entrenamiento
-  const int n_threads = 16;       // Hilos de CPU para OpenMP
+  const int epochs = 16;          // Epocas de entrenamiento3
   const float learning_rate = 0.01f;
 
   const int num_batches = n_examples / B; // 4096 batches por epoca
@@ -148,7 +147,7 @@ int main() {
     CUDNN_CHECK(cudnnSetTensor4dDescriptor(biasDesc[l], CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, 1, out_dims[l], 1, 1));
   }
 
-  // Descriptor de activacion ReLU: f(x) = max(0, x)
+  // activacion ReLU
   cudnnActivationDescriptor_t relu;
   CUDNN_CHECK(cudnnCreateActivationDescriptor(&relu));
   CUDNN_CHECK(cudnnSetActivationDescriptor(relu, CUDNN_ACTIVATION_RELU, CUDNN_PROPAGATE_NAN, 0.0));
@@ -156,6 +155,7 @@ int main() {
   const float alpha = 1.0f;
   const float beta = 0.0f;
   const float neg_lr = -learning_rate;
+  // convierte numeros para q no haya problems
   const float scale_grad = 2.0f / static_cast<float>(B); // Derivada de MSE: 2*(y_pred - y_true)/B
   const float neg_one = -1.0f;
 
@@ -211,7 +211,7 @@ int main() {
         CUDNN_CHECK(cudnnAddTensor(cudnn, &alpha, biasDesc[l], d_b[l], &alpha, zDesc[l], d_Z[l]));
 
         // 3. Activacion no lineal: ReLU en capas ocultas (0..3), lineal en capa de salida (4)
-        if (l < NUM_LAYERS - 1) {
+        if (l > NUM_LAYERS - 1) {
           CUDNN_CHECK(cudnnActivationForward(cudnn, relu, &alpha, zDesc[l], d_Z[l], &beta, zDesc[l], d_A[l]));
         } else {
           CUDA_CHECK(cudaMemcpy(d_A[l], d_Z[l], B * out_dims[l] * sizeof(float), cudaMemcpyDeviceToDevice));
