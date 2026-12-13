@@ -87,7 +87,7 @@ int main() {
   double t_cpu_data = (omp_get_wtime() - t_cpu_start) * 1000.0; // ms
 
   std::vector<float> h_Y_pred((size_t)B * out_dims[NUM_LAYERS - 1], 0.0f);
-  std::vector<float> h_ones(B, 1.0f); // Vector de unos [B x 1] para sumar gradientes de sesgos
+  std::vector<float> h_ones(B, 1.0f); // Vector de unos [B x 1] para sumar gradientes de BIAS
 
   // ================================================
   // 3. RESERVA Y COPIA DE MEMORIA EN GPU (DEVICE)
@@ -98,7 +98,7 @@ int main() {
   CUDA_CHECK(cudaMalloc(&d_ones, (size_t)B * sizeof(float)));
   CUDA_CHECK(cudaMemcpy(d_ones, h_ones.data(), h_ones.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-  // Arreglos de punteros en GPU para las 5 capas (formato Column-Major para cuBLAS)
+  // array de punteros para las capas en GPU para las 5 
   float *d_W[NUM_LAYERS], *d_b[NUM_LAYERS];     // Parametros: W [out x in], b [out x 1]
   float *d_Z[NUM_LAYERS], *d_A[NUM_LAYERS];     // Pre-activacion Z [out x B] y Post-activacion A [out x B]
   float *d_dW[NUM_LAYERS], *d_db[NUM_LAYERS];   // Gradientes de parametros
@@ -109,7 +109,7 @@ int main() {
     size_t b_size = (size_t)out_dims[l];
     size_t act_size = (size_t)out_dims[l] * B;
 
-    // Inicializar pesos y sesgos en Host con semillas distintas por capa
+    // Inicializar pesos y BIASs en Host con semillas distintas por capa
     std::vector<float> h_W = random_weights(w_size, 2 + l * 2);
     std::vector<float> h_b = random_weights(b_size, 3 + l * 2);
 
@@ -135,7 +135,7 @@ int main() {
   CUDNN_CHECK(cudnnCreate(&cudnn));
   CUBLAS_CHECK(cublasCreate(&blas));
 
-  // Descriptores 4D (NCHW) por capa para sumar sesgos (broadcasting) y aplicar ReLU en cuDNN
+  // Tensore por capa para sumar BIASs  y aplicar ReLU en cuDNN
   cudnnTensorDescriptor_t zDesc[NUM_LAYERS], biasDesc[NUM_LAYERS];
   for (int l = 0; l < NUM_LAYERS; ++l) {
     CUDNN_CHECK(cudnnCreateTensorDescriptor(&zDesc[l]));
@@ -218,18 +218,19 @@ int main() {
       CUDA_CHECK(cudaEventRecord(ev_fwd));
 
       // --- 5.3 BACKWARD PASS (CAPAS 4 A 0) ---
-      // 1. Derivada de la funcion de perdida MSE en la ultima capa (l = 4):
+      //  Derivada de la funcion de perdida MSE en la ultima capa:
+
       //    dZ[4] = dA[4] = (2 / B) * (Y_pred - Y_target)
       int last = NUM_LAYERS - 1;
       CUDA_CHECK(cudaMemcpy(d_dZ[last], d_A[last], B * out_dims[last] * sizeof(float), cudaMemcpyDeviceToDevice));
       CUBLAS_CHECK(cublasSaxpy(blas, B * out_dims[last], &neg_one, d_Y_target, 1, d_dZ[last], 1));
       CUBLAS_CHECK(cublasSscal(blas, B * out_dims[last], &scale_grad, d_dZ[last], 1));
 
-      // 2. Retropropagacion capa por capa desde la salida hasta la entrada
+      // 2. propagacion pa atra capa por capa desde la salida hasta la entrada
       for (int l = NUM_LAYERS - 1; l >= 0; --l) {
         const float *d_prev_act = (l == 0) ? d_X : d_A[l - 1];
 
-        // Para capas ocultas (l < 4), aplicar derivada de ReLU: dZ[l] = dA[l] * ReLU'(Z[l])
+        // Para capas  (l < 4), aplicar derivada de ReLU: dZ[l] = dA[l] * ReLU'(Z[l])
         if (l < NUM_LAYERS - 1) {
           CUDNN_CHECK(cudnnActivationBackward(cudnn, relu,
                                               &alpha, zDesc[l], d_A[l],
@@ -245,7 +246,7 @@ int main() {
                                  d_prev_act, in_dims[l],
                                  &beta, d_dW[l], out_dims[l]));
 
-        // Gradiente respecto al sesgo: db[l] = suma por filas de dZ[l]  -->  [out x B] * [B x 1] = [out x 1]
+        // Gradiente respecto al Bias: db[l] = suma por filas de dZ[l]  -->  [out x B] * [B x 1] = [out x 1]
         CUBLAS_CHECK(cublasSgemv(blas, CUBLAS_OP_N,
                                  out_dims[l], B,
                                  &alpha, d_dZ[l], out_dims[l],
