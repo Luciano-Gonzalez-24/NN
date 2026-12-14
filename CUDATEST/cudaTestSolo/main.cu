@@ -54,7 +54,7 @@ int main() {
   // ================================================
 
   const int n_examples = 1048576; // 2^20 ejemplos totales
-  const int B = 256;              // Batch size
+  const int B = 1024;              // Batch size
   const int epochs = 16;          // Epocas de entrenamiento3
   const float learning_rate = 0.01f;
   const int num_batches = n_examples / B; // 4096 batches por epoca
