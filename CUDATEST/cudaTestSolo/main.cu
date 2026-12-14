@@ -74,12 +74,12 @@ int main() {
   float *X = (float *)malloc((size_t)in_dims[0] * n_examples * sizeof(float));
   float *Y = (float *)malloc((size_t)out_dims[NUM_LAYERS - 1] * n_examples * sizeof(float));
 
-  // Generacion secuencial de X en [0, 1) (drand48 no es thread-safe)
+  // Generacion secuencial de X en [0, 1) 
   for (int i = 0; i < n_examples; i++) {
     X[i] = (float)drand48();
   }
 
-  // Evaluacion paralela de Y = 2*X^2 + 1 usando OpenMP con 16 hilos
+  // Evaluacion paralela de Y = 2*X^2 + 1 
   for (int i = 0; i < n_examples; i++) {
     Y[i] = 2.0f * X[i] * X[i] + 1.0f;
   }
