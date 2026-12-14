@@ -11,11 +11,17 @@
 #include <papi.h>
 #define PAPI_NUM_EVENTS 3
 
+typedef struct {
+  long long cyc;
+  long long ins;
+  long long l1dcm;
+} PapiPhaseCounters;
+
 static unsigned long papi_omp_thread_id(void) {
   return (unsigned long)omp_get_thread_num();
 }
 
-static int papi_init_thread_eventset(int *event_set, long long *values) {
+static int papi_init_thread_eventset(int *event_set) {
   int events[PAPI_NUM_EVENTS] = {PAPI_TOT_CYC, PAPI_TOT_INS, PAPI_L1_DCM};
   *event_set = PAPI_NULL;
 
@@ -26,12 +32,54 @@ static int papi_init_thread_eventset(int *event_set, long long *values) {
     return -1;
   }
   for (int i = 0; i < PAPI_NUM_EVENTS; i++) {
-    values[i] = 0;
-    if (PAPI_add_event(*event_set, events[i]) != PAPI_OK) {
-      /* Si algún evento preset no está disponible en el hardware/PMU, se omite sin abortar */
-    }
+    PAPI_add_event(*event_set, events[i]);
   }
   return 0;
+}
+
+static inline void papi_phase_begin(int active, int event_set) {
+  if (active) {
+    PAPI_reset(event_set);
+  }
+}
+
+static inline void papi_phase_end(int active, int event_set, PapiPhaseCounters *acc) {
+  if (active) {
+    long long delta[PAPI_NUM_EVENTS] = {0, 0, 0};
+    if (PAPI_accum(event_set, delta) == PAPI_OK) {
+      acc->cyc += delta[0];
+      acc->ins += delta[1];
+      acc->l1dcm += delta[2];
+    }
+  }
+}
+
+static void papi_print_phase_summary(const char *phase_name, int n_threads,
+                                   const PapiPhaseCounters *threads_arr) {
+  long long sum_cyc = 0, sum_ins = 0, sum_l1dcm = 0;
+  long long max_cyc = 0, max_ins = 0, max_l1dcm = 0;
+
+  for (int t = 0; t < n_threads; t++) {
+    sum_cyc += threads_arr[t].cyc;
+    sum_ins += threads_arr[t].ins;
+    sum_l1dcm += threads_arr[t].l1dcm;
+    if (threads_arr[t].cyc > max_cyc) max_cyc = threads_arr[t].cyc;
+    if (threads_arr[t].ins > max_ins) max_ins = threads_arr[t].ins;
+    if (threads_arr[t].l1dcm > max_l1dcm) max_l1dcm = threads_arr[t].l1dcm;
+  }
+
+  double avg_cyc = (double)sum_cyc / (double)n_threads;
+  double avg_ins = (double)sum_ins / (double)n_threads;
+  double avg_l1dcm = (double)sum_l1dcm / (double)n_threads;
+  double ipc_avg = (avg_cyc > 0.0) ? (avg_ins / avg_cyc) : 0.0;
+
+  printf("  [%s] prom/hilo -> CYC: %.0f | INS: %.0f | IPC: %.4f | L1_DCM: %.0f\n",
+         phase_name, avg_cyc, avg_ins, ipc_avg, avg_l1dcm);
+  printf("  [%s] total/max   -> CYC: %lld (max %lld) | INS: %lld (max %lld) | L1_DCM: %lld (max %lld)\n",
+         phase_name, sum_cyc, max_cyc, sum_ins, max_ins, sum_l1dcm, max_l1dcm);
+  printf("PAPI_PHASE_CSV,%s,%d,%lld,%lld,%lld,%.4f,%lld,%lld,%lld\n",
+         phase_name, n_threads, sum_cyc, sum_ins, sum_l1dcm, ipc_avg,
+         max_cyc, max_ins, max_l1dcm);
 }
 #endif
 
@@ -59,9 +107,9 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
       papi_ready = 1;
     }
   }
-  long long *papi_cyc_threads = (long long *)calloc(n_threads, sizeof(long long));
-  long long *papi_ins_threads = (long long *)calloc(n_threads, sizeof(long long));
-  long long *papi_l1dcm_threads = (long long *)calloc(n_threads, sizeof(long long));
+  PapiPhaseCounters *papi_fw_threads = (PapiPhaseCounters *)calloc(n_threads, sizeof(PapiPhaseCounters));
+  PapiPhaseCounters *papi_bw_threads = (PapiPhaseCounters *)calloc(n_threads, sizeof(PapiPhaseCounters));
+  PapiPhaseCounters *papi_upd_threads = (PapiPhaseCounters *)calloc(n_threads, sizeof(PapiPhaseCounters));
 #endif
 
   int final_size = neuralnet->layers[num_layers - 1].output_size;
@@ -101,13 +149,15 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
 
 #ifdef USE_PAPI
     int event_set = PAPI_NULL;
-    long long papi_vals[PAPI_NUM_EVENTS] = {0, 0, 0};
-    long long papi_read_buf[PAPI_NUM_EVENTS] = {0, 0, 0};
     int thread_papi_ok = 0;
+    PapiPhaseCounters my_papi_fw = {0, 0, 0};
+    PapiPhaseCounters my_papi_bw = {0, 0, 0};
+    PapiPhaseCounters my_papi_upd = {0, 0, 0};
 
-    if (papi_ready && papi_init_thread_eventset(&event_set, papi_vals) == 0) {
-      thread_papi_ok = 1;
-      PAPI_start(event_set);
+    if (papi_ready && papi_init_thread_eventset(&event_set) == 0) {
+      if (PAPI_start(event_set) == PAPI_OK) {
+        thread_papi_ok = 1;
+      }
     }
 #endif
 
@@ -117,6 +167,9 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
       ////////// BATCH //////////////
       for (int batch = 0; batch < n_batches; batch++) {
         double t_fw_start = omp_get_wtime();
+#ifdef USE_PAPI
+        papi_phase_begin(thread_papi_ok, event_set);
+#endif
 
         float *x = &X[(long long)batch * batch_size * First_Layer->input_size];
         float *y = &Y[(long long)batch * batch_size * Last_Layer->output_size];
@@ -179,9 +232,15 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
           }
         }
 
+#ifdef USE_PAPI
+        papi_phase_end(thread_papi_ok, event_set, &my_papi_fw);
+#endif
         double t_bw_start = omp_get_wtime();
         my_fw += (t_bw_start - t_fw_start);
 
+#ifdef USE_PAPI
+        papi_phase_begin(thread_papi_ok, event_set);
+#endif
         // BACKWARD
         grad = grad_buffer;
         for (int ex = first_row; ex < last_row; ex++) {
@@ -254,11 +313,17 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
                     1.0f, &grad[(long long)first_row * output_size], output_size, input, input_size,
                     0.0f, &grad_weights[neuralnet->weights_starter_point[0]], input_size);
 
+#ifdef USE_PAPI
+        papi_phase_end(thread_papi_ok, event_set, &my_papi_bw);
+#endif
         double t_bw_end = omp_get_wtime();
         my_bw += (t_bw_end - t_bw_start);
 
 #pragma omp barrier
         double t0 = omp_get_wtime();
+#ifdef USE_PAPI
+        papi_phase_begin(thread_papi_ok, event_set);
+#endif
         for (int layer_indx = 0; layer_indx < num_layers; layer_indx++) {
           DenseLayer *Layer = &(neuralnet->layers[layer_indx]);
           int input_size = Layer->input_size;
@@ -286,6 +351,9 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
           }
         }
 
+#ifdef USE_PAPI
+        papi_phase_end(thread_papi_ok, event_set, &my_papi_upd);
+#endif
 #pragma omp barrier
         my_update += (omp_get_wtime() - t0);
       } // batch
@@ -304,17 +372,14 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
 
 #ifdef USE_PAPI
     if (thread_papi_ok) {
-      if (PAPI_stop(event_set, papi_read_buf) == PAPI_OK) {
-        papi_vals[0] = papi_read_buf[0];
-        papi_vals[1] = papi_read_buf[1];
-        papi_vals[2] = papi_read_buf[2];
-      }
+      long long dummy[PAPI_NUM_EVENTS] = {0, 0, 0};
+      PAPI_stop(event_set, dummy);
       PAPI_cleanup_eventset(event_set);
       PAPI_destroy_eventset(&event_set);
       PAPI_unregister_thread();
-      papi_cyc_threads[thread_id] = papi_vals[0];
-      papi_ins_threads[thread_id] = papi_vals[1];
-      papi_l1dcm_threads[thread_id] = papi_vals[2];
+      papi_fw_threads[thread_id] = my_papi_fw;
+      papi_bw_threads[thread_id] = my_papi_bw;
+      papi_upd_threads[thread_id] = my_papi_upd;
     }
 #endif
 
@@ -354,33 +419,15 @@ int NN_loop_relu(NeuralNetwork *neuralnet, int epochs, float *X, float *Y,
 
 #ifdef USE_PAPI
   if (papi_ready) {
-    long long sum_cyc = 0, sum_ins = 0, sum_l1dcm = 0;
-    long long max_cyc = 0, max_ins = 0, max_l1dcm = 0;
-    for (int t = 0; t < T_used; t++) {
-      sum_cyc += papi_cyc_threads[t];
-      sum_ins += papi_ins_threads[t];
-      sum_l1dcm += papi_l1dcm_threads[t];
-      if (papi_cyc_threads[t] > max_cyc) max_cyc = papi_cyc_threads[t];
-      if (papi_ins_threads[t] > max_ins) max_ins = papi_ins_threads[t];
-      if (papi_l1dcm_threads[t] > max_l1dcm) max_l1dcm = papi_l1dcm_threads[t];
-    }
-    double avg_cyc = (double)sum_cyc / (double)T_used;
-    double avg_ins = (double)sum_ins / (double)T_used;
-    double avg_l1dcm = (double)sum_l1dcm / (double)T_used;
-    double ipc_avg = (avg_cyc > 0.0) ? (avg_ins / avg_cyc) : 0.0;
-
-    printf("\n================ METRICAS HARDWARE (PAPI) ========================\n");
-    printf("  - PAPI_TOT_CYC (prom/hilo):         %.0f  (total: %lld, max: %lld)\n", avg_cyc, sum_cyc, max_cyc);
-    printf("  - PAPI_TOT_INS (prom/hilo):         %.0f  (total: %lld, max: %lld)\n", avg_ins, sum_ins, max_ins);
-    printf("  - IPC promedio por hilo:            %.4f\n", ipc_avg);
-    printf("  - PAPI_L1_DCM  (prom/hilo):         %.0f  (total: %lld, max: %lld)\n", avg_l1dcm, sum_l1dcm, max_l1dcm);
-    printf("PAPI_CSV,%d,%lld,%lld,%lld,%.4f,%lld,%lld,%lld\n",
-           n_threads, sum_cyc, sum_ins, sum_l1dcm, ipc_avg, max_cyc, max_ins, max_l1dcm);
+    printf("\n================ METRICAS HARDWARE POR FASE (PAPI) =============\n");
+    papi_print_phase_summary("FW", T_used, papi_fw_threads);
+    papi_print_phase_summary("BW", T_used, papi_bw_threads);
+    papi_print_phase_summary("SGD", T_used, papi_upd_threads);
     printf("=================================================================\n");
   }
-  free(papi_cyc_threads);
-  free(papi_ins_threads);
-  free(papi_l1dcm_threads);
+  free(papi_fw_threads);
+  free(papi_bw_threads);
+  free(papi_upd_threads);
 #endif
 
   free(grad_buffer);
@@ -419,9 +466,9 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
       papi_ready = 1;
     }
   }
-  long long *papi_cyc_threads = (long long *)calloc(n_threads, sizeof(long long));
-  long long *papi_ins_threads = (long long *)calloc(n_threads, sizeof(long long));
-  long long *papi_l1dcm_threads = (long long *)calloc(n_threads, sizeof(long long));
+  PapiPhaseCounters *papi_fw_threads = (PapiPhaseCounters *)calloc(n_threads, sizeof(PapiPhaseCounters));
+  PapiPhaseCounters *papi_bw_threads = (PapiPhaseCounters *)calloc(n_threads, sizeof(PapiPhaseCounters));
+  PapiPhaseCounters *papi_upd_threads = (PapiPhaseCounters *)calloc(n_threads, sizeof(PapiPhaseCounters));
 #endif
 
   int final_size = neuralnet->layers[num_layers - 1].output_size;
@@ -461,13 +508,15 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
 
 #ifdef USE_PAPI
     int event_set = PAPI_NULL;
-    long long papi_vals[PAPI_NUM_EVENTS] = {0, 0, 0};
-    long long papi_read_buf[PAPI_NUM_EVENTS] = {0, 0, 0};
     int thread_papi_ok = 0;
+    PapiPhaseCounters my_papi_fw = {0, 0, 0};
+    PapiPhaseCounters my_papi_bw = {0, 0, 0};
+    PapiPhaseCounters my_papi_upd = {0, 0, 0};
 
-    if (papi_ready && papi_init_thread_eventset(&event_set, papi_vals) == 0) {
-      thread_papi_ok = 1;
-      PAPI_start(event_set);
+    if (papi_ready && papi_init_thread_eventset(&event_set) == 0) {
+      if (PAPI_start(event_set) == PAPI_OK) {
+        thread_papi_ok = 1;
+      }
     }
 #endif
 
@@ -477,6 +526,9 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
       ////////// BATCH //////////////
       for (int batch = 0; batch < n_batches; batch++) {
         double t_fw_start = omp_get_wtime();
+#ifdef USE_PAPI
+        papi_phase_begin(thread_papi_ok, event_set);
+#endif
 
         float *x = &X[(long long)batch * batch_size * First_Layer->input_size];
         float *y = &Y[(long long)batch * batch_size * Last_Layer->output_size];
@@ -539,9 +591,15 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
           }
         }
 
+#ifdef USE_PAPI
+        papi_phase_end(thread_papi_ok, event_set, &my_papi_fw);
+#endif
         double t_bw_start = omp_get_wtime();
         my_fw += (t_bw_start - t_fw_start);
 
+#ifdef USE_PAPI
+        papi_phase_begin(thread_papi_ok, event_set);
+#endif
         // BACKWARD
         grad = grad_buffer;
         for (int ex = first_row; ex < last_row; ex++) {
@@ -615,11 +673,17 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
                     1.0f, &grad[(long long)first_row * output_size], output_size, input, input_size,
                     0.0f, &grad_weights[neuralnet->weights_starter_point[0]], input_size);
 
+#ifdef USE_PAPI
+        papi_phase_end(thread_papi_ok, event_set, &my_papi_bw);
+#endif
         double t_bw_end = omp_get_wtime();
         my_bw += (t_bw_end - t_bw_start);
 
 #pragma omp barrier
         double t0 = omp_get_wtime();
+#ifdef USE_PAPI
+        papi_phase_begin(thread_papi_ok, event_set);
+#endif
         for (int layer_indx = 0; layer_indx < num_layers; layer_indx++) {
           DenseLayer *Layer = &(neuralnet->layers[layer_indx]);
           int input_size = Layer->input_size;
@@ -647,6 +711,9 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
           }
         }
 
+#ifdef USE_PAPI
+        papi_phase_end(thread_papi_ok, event_set, &my_papi_upd);
+#endif
 #pragma omp barrier
         my_update += (omp_get_wtime() - t0);
       } // batch
@@ -665,17 +732,14 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
 
 #ifdef USE_PAPI
     if (thread_papi_ok) {
-      if (PAPI_stop(event_set, papi_read_buf) == PAPI_OK) {
-        papi_vals[0] = papi_read_buf[0];
-        papi_vals[1] = papi_read_buf[1];
-        papi_vals[2] = papi_read_buf[2];
-      }
+      long long dummy[PAPI_NUM_EVENTS] = {0, 0, 0};
+      PAPI_stop(event_set, dummy);
       PAPI_cleanup_eventset(event_set);
       PAPI_destroy_eventset(&event_set);
       PAPI_unregister_thread();
-      papi_cyc_threads[thread_id] = papi_vals[0];
-      papi_ins_threads[thread_id] = papi_vals[1];
-      papi_l1dcm_threads[thread_id] = papi_vals[2];
+      papi_fw_threads[thread_id] = my_papi_fw;
+      papi_bw_threads[thread_id] = my_papi_bw;
+      papi_upd_threads[thread_id] = my_papi_upd;
     }
 #endif
 
@@ -715,33 +779,15 @@ int NN_loop_sigmoid_fast(NeuralNetwork *neuralnet, int epochs, float *X, float *
 
 #ifdef USE_PAPI
   if (papi_ready) {
-    long long sum_cyc = 0, sum_ins = 0, sum_l1dcm = 0;
-    long long max_cyc = 0, max_ins = 0, max_l1dcm = 0;
-    for (int t = 0; t < T_used; t++) {
-      sum_cyc += papi_cyc_threads[t];
-      sum_ins += papi_ins_threads[t];
-      sum_l1dcm += papi_l1dcm_threads[t];
-      if (papi_cyc_threads[t] > max_cyc) max_cyc = papi_cyc_threads[t];
-      if (papi_ins_threads[t] > max_ins) max_ins = papi_ins_threads[t];
-      if (papi_l1dcm_threads[t] > max_l1dcm) max_l1dcm = papi_l1dcm_threads[t];
-    }
-    double avg_cyc = (double)sum_cyc / (double)T_used;
-    double avg_ins = (double)sum_ins / (double)T_used;
-    double avg_l1dcm = (double)sum_l1dcm / (double)T_used;
-    double ipc_avg = (avg_cyc > 0.0) ? (avg_ins / avg_cyc) : 0.0;
-
-    printf("\n================ METRICAS HARDWARE (PAPI) ========================\n");
-    printf("  - PAPI_TOT_CYC (prom/hilo):         %.0f  (total: %lld, max: %lld)\n", avg_cyc, sum_cyc, max_cyc);
-    printf("  - PAPI_TOT_INS (prom/hilo):         %.0f  (total: %lld, max: %lld)\n", avg_ins, sum_ins, max_ins);
-    printf("  - IPC promedio por hilo:            %.4f\n", ipc_avg);
-    printf("  - PAPI_L1_DCM  (prom/hilo):         %.0f  (total: %lld, max: %lld)\n", avg_l1dcm, sum_l1dcm, max_l1dcm);
-    printf("PAPI_CSV,%d,%lld,%lld,%lld,%.4f,%lld,%lld,%lld\n",
-           n_threads, sum_cyc, sum_ins, sum_l1dcm, ipc_avg, max_cyc, max_ins, max_l1dcm);
+    printf("\n================ METRICAS HARDWARE POR FASE (PAPI) =============\n");
+    papi_print_phase_summary("FW", T_used, papi_fw_threads);
+    papi_print_phase_summary("BW", T_used, papi_bw_threads);
+    papi_print_phase_summary("SGD", T_used, papi_upd_threads);
     printf("=================================================================\n");
   }
-  free(papi_cyc_threads);
-  free(papi_ins_threads);
-  free(papi_l1dcm_threads);
+  free(papi_fw_threads);
+  free(papi_bw_threads);
+  free(papi_upd_threads);
 #endif
 
   free(grad_buffer);
